@@ -28,6 +28,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraftforge.network.NetworkHooks;
 import net.minecraft.world.level.material.MapColor;
 import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.shapes.BooleanOp;
 import net.minecraft.world.phys.shapes.CollisionContext;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
@@ -38,7 +39,8 @@ public final class CrossCableBlock extends BaseEntityBlock {
             BooleanProperty.create("north"),BooleanProperty.create("south"),BooleanProperty.create("west"),BooleanProperty.create("east")};
     private final boolean smart;
     private final boolean dense;
-    private final VoxelShape[] shapes=new VoxelShape[64];
+    /** By width and connected faces. Built when first asked for: all of them at once took seconds of the game's start. */
+    private static final VoxelShape[][] SHAPES=new VoxelShape[2][64];
 
     public CrossCableBlock(boolean smart, boolean dense) {
         super(BlockBehaviour.Properties.of().mapColor(MapColor.METAL).strength(0.8F).sound(SoundType.METAL).noOcclusion());
@@ -46,20 +48,27 @@ public final class CrossCableBlock extends BaseEntityBlock {
         BlockState defaults=stateDefinition.any().setValue(CUSTOM,false);
         for(var property:CONNECTIONS)defaults=defaults.setValue(property,false);
         registerDefaultState(defaults);
-        VoxelShape result = Shapes.empty();
-        for (var b : CableGeometry.housing(dense)) result = Shapes.or(result, box(b.x0(),b.y0(),b.z0(),b.x1(),b.y1(),b.z1()));
-        for (var b : CableGeometry.frame(dense)) result = Shapes.or(result, box(b.x0(),b.y0(),b.z0(),b.x1(),b.y1(),b.z1()));
-        for(int port=0;port<6;port++)for(var b:CableGeometry.collar(port,dense))
-            result=Shapes.or(result,box(b.x0(),b.y0(),b.z0(),b.x1(),b.y1(),b.z1()));
-        shapes[0]=result.optimize();
-        for(int mask=1;mask<shapes.length;mask++) {
+    }
+
+    private static VoxelShape shape(boolean dense,int mask) {
+        VoxelShape[] known=SHAPES[dense?1:0];
+        VoxelShape shape=known[mask];
+        if(shape!=null)return shape;
+        if(mask==0) {
+            shape=add(add(Shapes.empty(),CableGeometry.housing(dense)),CableGeometry.frame(dense));
+            for(int port=0;port<6;port++)shape=add(shape,CableGeometry.collar(port,dense));
+        } else {
             int port=Integer.numberOfTrailingZeros(mask);
-            var b=CableGeometry.connector(port,dense);
-            var shape=Shapes.or(shapes[mask & (mask-1)],box(b.x0(),b.y0(),b.z0(),b.x1(),b.y1(),b.z1()));
-            for(var collar:CableGeometry.connectedCollar(port,dense))shape=Shapes.or(shape,
-                    box(collar.x0(),collar.y0(),collar.z0(),collar.x1(),collar.y1(),collar.z1()));
-            shapes[mask]=shape.optimize();
+            shape=add(shape(dense,mask & (mask-1)),List.of(CableGeometry.connector(port,dense)));
+            shape=add(shape,CableGeometry.connectedCollar(port,dense));
         }
+        // Shapes.or would optimize after every single box; once at the end gives the same shape.
+        return known[mask]=shape.optimize();
+    }
+
+    private static VoxelShape add(VoxelShape shape,List<CableGeometry.Box> boxes) {
+        for(var b:boxes)shape=Shapes.joinUnoptimized(shape,box(b.x0(),b.y0(),b.z0(),b.x1(),b.y1(),b.z1()),BooleanOp.OR);
+        return shape;
     }
 
     public boolean smart() { return smart; }
@@ -73,7 +82,7 @@ public final class CrossCableBlock extends BaseEntityBlock {
     @Override public VoxelShape getShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext context) {
         int mask=0;
         for(int port=0;port<6;port++)if(state.getValue(CONNECTIONS[port]))mask|=1<<port;
-        return shapes[mask];
+        return shape(dense,mask);
     }
     @Override public void setPlacedBy(Level level, BlockPos pos, BlockState state, LivingEntity entity, ItemStack stack) {
         if (!level.isClientSide && entity instanceof Player player && level.getBlockEntity(pos) instanceof CrossCableBlockEntity cable) cable.setOwner(player);
